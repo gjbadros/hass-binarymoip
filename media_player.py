@@ -3,11 +3,9 @@ import logging
 
 from homeassistant.components.media_player import (
     MediaPlayerEntity,
+    MediaPlayerEntityFeature,
 )
-from homeassistant.components.media_player.const import (
-    SUPPORT_SELECT_SOURCE,
-)
-from ..binarymoip import DEVICES
+from . import DEVICES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -17,7 +15,7 @@ DEVICE_NAME = 'Binary MoIP Rx'
 
 ICON = 'mdi:television'
 
-SUPPORTED_COMMANDS = SUPPORT_SELECT_SOURCE
+SUPPORTED_COMMANDS = MediaPlayerEntityFeature.SELECT_SOURCE
 
 
 def setup_platform(hass, config, add_devices, discovery_info=None):
