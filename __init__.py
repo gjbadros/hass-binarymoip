@@ -40,6 +40,7 @@ RETRY_INITIAL = timedelta(seconds=60)
 RETRY_MAX = timedelta(minutes=10)
 RECONNECT_INTERVAL = 30  # seconds between reconnect attempts while down
 MIN_UPDATE_INTERVAL = 5  # seconds; every Rx entity polls, one query serves all
+READ_QUIET_GAP = 0.5  # seconds of silence that ends a multi-line reply
 
 CONFIG_SCHEMA = vol.Schema({
     DOMAIN: vol.Schema({
@@ -64,21 +65,60 @@ def _reachable(host):
         return False
 
 
-def _connect(host, username, password):
-    """Return a connected MoIP with its devices enumerated, or None."""
+def _patient_moip_class():
+    """pybinarymoip's MoIP, reading multi-line replies more patiently.
+
+    The library's _read_full() stops at the first 0.1 s gap. Just after the
+    controller's link comes up its replies can stall longer than that, so
+    the device or routing list came back cut short (seen 2026-12-12:
+    IndexError in ?Receivers).  Also stop on EOF instead of spinning.
+    """
     from pybinarymoip import MoIP
 
+    class PatientMoIP(MoIP):
+        def _read_full(self):
+            answer = ""
+            while True:
+                chunk = self._read_raw(timeout=READ_QUIET_GAP)
+                if not chunk:  # None = quiet gap, "" = connection closed
+                    return answer
+                answer += chunk
+
+    return PatientMoIP
+
+
+def _complete(m):
+    """Return None if m's device lists and routing are complete, else why not."""
+    with m._socket_lock:
+        m._read_full()  # drain anything unread
+        m._send("?Devices\n")
+        num_tx, num_rx = (int(x) for x in m._read_after_equals().split(",", 1))
+    if (len(m.transmitters), len(m.receivers)) != (num_tx, num_rx):
+        return "got %d Tx/%d Rx names, controller has %d/%d" % (
+            len(m.transmitters), len(m.receivers), num_tx, num_rx)
+    m._update_inputs()  # raises if the routing map doesn't fit the lists
+    return None
+
+
+def _connect(host, username, password):
+    """Return a connected MoIP with its devices enumerated, or None."""
     if not _reachable(host):
         return None
+    m = None
     try:
-        m = MoIP(host, username, password)
+        m = _patient_moip_class()(host, username, password)
         m.connect()  # logs and returns (does not raise) on failure
+        if not m.receivers:
+            problem = "no receivers"
+        else:
+            problem = _complete(m)
     except Exception as e:
-        _LOGGER.error("Could not set up MoIP at %s - %s", host, e)
-        return None
-    if not m.receivers:
-        _LOGGER.warning("MoIP at %s answered but reported no receivers", host)
-        _close(m)
+        problem = "%s: %s" % (type(e).__name__, e)
+    if problem:
+        _LOGGER.warning("MoIP at %s answered but the setup was incomplete "
+                        "(%s); will retry", host, problem)
+        if m is not None:
+            _close(m)
         return None
     return m
 
