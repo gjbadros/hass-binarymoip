@@ -5,7 +5,8 @@ from homeassistant.components.media_player import (
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
 )
-from . import DEVICES
+from homeassistant.exceptions import HomeAssistantError
+from . import DEVICES, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -20,74 +21,85 @@ SUPPORTED_COMMANDS = MediaPlayerEntityFeature.SELECT_SOURCE
 
 def setup_platform(hass, config, add_devices, discovery_info=None):
     """Set up the MoIP receivers as media_player devices."""
-    devs = []
-    for mp in hass.data[DEVICES]['media_player']:
-        hass_mp = MoIP_MediaPlayer_Rx(mp)
-        devs.append(hass_mp)
-
+    hub = hass.data[DOMAIN]
+    devs = [MoIP_MediaPlayer_Rx(hub, num, name)
+            for (num, name) in hass.data[DEVICES]['media_player']]
     add_devices(devs, True)
     _LOGGER.debug("MoIP Added %s", devs)
     return True
 
 
 class MoIP_MediaPlayer_Rx(MediaPlayerEntity):
-    """Media Player implementation for MoIP Receiver."""
+    """Media Player implementation for MoIP Receiver.
 
-    def __init__(self, moip_rx):
+    Holds the receiver's number, not the pybinarymoip object, because the
+    hub replaces that object on every reconnect.
+    """
+
+    def __init__(self, hub, num, name):
         """Initialize MoIP Rx device."""
-        self._rx = moip_rx
-        self._unique_id = 'binarymoip-tx-{}-{}'.format(
-            moip_rx.name, moip_rx.num)
+        self._hub = hub
+        self._num = num
+        self._rx_name = name
+        # 'tx' is historical; kept so the entity registry still matches.
+        self._unique_id = 'binarymoip-tx-{}-{}'.format(name, num)
 
-#    @util.Throttle(MIN_TIME_BETWEEN_SCANS, MIN_TIME_BETWEEN_FORCED_SCANS)
+    @property
+    def _rx(self):
+        return self._hub.receiver(self._num)
+
     def update(self):
-        """Retrieve latest state of the device."""
-        self._rx._mc._update_inputs()
+        """Retrieve latest state of the device (reconnects if needed)."""
+        self._hub.update_inputs()
+
+    @property
+    def available(self):
+        return self._rx is not None
 
     def tx_full_name(self, tx_num):
         """Returns the full name of the transmitter with number tx_num.
         This returns a string like '1-AVR'."""
-        num_transmitters = len(self._rx._mc.transmitters)
-        if tx_num > num_transmitters:
+        transmitters = self._hub.transmitters()
+        if tx_num > len(transmitters):
             _LOGGER.error("tx_num = %s is too large, only %s transmitters",
-                          tx_num, num_transmitters)
+                          tx_num, len(transmitters))
             return None
-        else:
-            tx = self._rx._mc.transmitters[tx_num-1]
-            return "%d-%s" % (tx_num, tx.name)
+        return "%d-%s" % (tx_num, transmitters[tx_num-1].name)
 
     @property
     def state(self):
         """Return the state of the device."""
-        return self._rx._input and self._rx._input.num
+        rx = self._rx
+        return rx and rx._input and rx._input.num
 
     @property
     def name(self):
         """Return the name of the device."""
-        return "moip_rx_" + self._rx.name
+        return "moip_rx_" + self._rx_name
 
     @property
     def source(self):
         """Return current input of the device."""
-        if self._rx._input:
-            return self.tx_full_name(self._rx._input.num)
+        rx = self._rx
+        if rx and rx._input:
+            return self.tx_full_name(rx._input.num)
 
     def select_source(self, source):
         """Select input source."""
         (source_num, rest) = source.split("-", 1)
-        _LOGGER.info("Switching %s to %s - #%s", self._rx, source, source_num)
-        self._rx.switch_to_tx(int(source_num)-1)  # they are 0-indexed in lib
+        _LOGGER.info("Switching Rx %s to %s - #%s",
+                     self._rx_name, source, source_num)
+        # they are 0-indexed in lib
+        if not self._hub.switch(self._num, int(source_num)-1):
+            raise HomeAssistantError(
+                "MoIP controller at %s is not reachable" % self._hub.host)
         self.schedule_update_ha_state()
 
     @property
     def source_list(self):
         """Return list of available inputs of the device."""
-        ai = []
-        num = 1
-        for t in self._rx._mc.transmitters:
-            ai.append("%d-%s" % (num, t.name))
-            num += 1
-        return ai
+        return ["%d-%s" % (num, t.name)
+                for num, t in enumerate(self._hub.transmitters(), start=1)]
 
     @property
     def supported_features(self):
